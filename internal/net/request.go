@@ -3,12 +3,14 @@ package net
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alist-org/alist/v3/pkg/utils"
@@ -29,6 +31,15 @@ const DefaultDownloadConcurrency = 2
 // DefaultPartBodyMaxRetries is the default number of retries to make when a part fails to download.
 const DefaultPartBodyMaxRetries = 3
 
+// A part body that delivers less than DefaultSlowPartMinBytes within
+// DefaultSlowPartWindow is reconnected. A single congested upstream connection
+// otherwise caps the whole stream at its rate, because parts are read in order.
+const (
+	DefaultSlowPartWindow     = 5 * time.Second
+	DefaultSlowPartMinBytes   = 512 * utils.KB
+	DefaultSlowPartMaxRetries = 5
+)
+
 var DefaultConcurrencyLimit *ConcurrencyLimit
 
 type Downloader struct {
@@ -36,6 +47,16 @@ type Downloader struct {
 
 	// PartBodyMaxRetries is the number of retry attempts to make for failed part downloads.
 	PartBodyMaxRetries int
+
+	// SlowPartWindow and SlowPartMinBytes define a stalled part body: fewer
+	// than SlowPartMinBytes received over SlowPartWindow. A stalled body is
+	// dropped and the rest of the part is requested on a new connection, up
+	// to SlowPartMaxRetries times per part (these do not use up
+	// PartBodyMaxRetries); after that the part is left to finish at whatever
+	// rate it gets. Zero values use the defaults; a negative window disables it.
+	SlowPartWindow     time.Duration
+	SlowPartMinBytes   int64
+	SlowPartMaxRetries int
 
 	// The number of goroutines to spin up in parallel when sending parts.
 	// If this is set to zero, the DefaultDownloadConcurrency value will be used.
@@ -84,6 +105,15 @@ func (d Downloader) Download(ctx context.Context, p *HttpRequestParams) (readClo
 	}
 	if impl.cfg.HttpClient == nil {
 		impl.cfg.HttpClient = DefaultHttpRequestFunc
+	}
+	if impl.cfg.SlowPartWindow == 0 {
+		impl.cfg.SlowPartWindow = DefaultSlowPartWindow
+	}
+	if impl.cfg.SlowPartMinBytes == 0 {
+		impl.cfg.SlowPartMinBytes = DefaultSlowPartMinBytes
+	}
+	if impl.cfg.SlowPartMaxRetries == 0 {
+		impl.cfg.SlowPartMaxRetries = DefaultSlowPartMaxRetries
 	}
 
 	return impl.download()
@@ -332,6 +362,7 @@ func (d *downloader) downloadChunk(ch *chunk) error {
 	var n int64
 	var err error
 	overloadRetry := 0
+	slowRetry := 0
 	for retry := 0; retry <= d.cfg.PartBodyMaxRetries; retry++ {
 		if d.getErr() != nil {
 			return nil
@@ -361,6 +392,15 @@ func (d *downloader) downloadChunk(ch *chunk) error {
 				ch.size -= n
 				params.Range.Start = ch.start
 				params.Range.Length = ch.size
+			}
+			if errors.Is(err, errSlowPart) {
+				slowRetry++
+				if slowRetry >= d.cfg.SlowPartMaxRetries {
+					ch.slowGuardOff = true
+				}
+				log.Infof("chunk_%d: %v, reconnecting (%d/%d)", ch.id, err, slowRetry, d.cfg.SlowPartMaxRetries)
+				retry--
+				continue
 			}
 			log.Warnf("err chunk_%d, object part download error %s, retrying attempt %d. %v",
 				ch.id, params.URL, retry, err)
@@ -453,7 +493,7 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 		}
 	}
 	d.sendChunkTask(true)
-	n, err := utils.CopyWithBuffer(ch.buf, resp.Body)
+	n, err := d.copyPartBody(ch, resp.Body)
 
 	if err != nil {
 		return n, &errNeedRetry{err: err}
@@ -465,6 +505,66 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 
 	return n, nil
 }
+
+var errSlowPart = errors.New("part body too slow")
+
+// copyPartBody copies a part body into its buffer. Unless the guard is off,
+// it drops the body when a window passes with too little data, returning
+// errSlowPart with the bytes copied so far so the caller can resume the part.
+// Writes go to an in-memory buffer and never wait on the client, so a slow
+// body here is the upstream connection, not playback pacing.
+func (d *downloader) copyPartBody(ch *chunk, body io.ReadCloser) (int64, error) {
+	window := d.cfg.SlowPartWindow
+	if window <= 0 || ch.slowGuardOff {
+		return utils.CopyWithBuffer(ch.buf, body)
+	}
+	counter := &progressWriter{w: ch.buf}
+	done := make(chan struct{})
+	var stalled atomic.Bool
+	var stalledMsg atomic.Value
+	go func() {
+		ticker := time.NewTicker(window)
+		defer ticker.Stop()
+		var last int64
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				got := counter.n.Load()
+				need := d.cfg.SlowPartMinBytes
+				if remaining := ch.size - last; remaining < need {
+					need = remaining
+				}
+				if got-last < need {
+					stalledMsg.Store(fmt.Sprintf("%d KB in %v", (got-last)/1024, window))
+					stalled.Store(true)
+					_ = body.Close()
+					return
+				}
+				last = got
+			}
+		}
+	}()
+	n, err := utils.CopyWithBuffer(counter, body)
+	close(done)
+	if stalled.Load() {
+		return n, fmt.Errorf("%w: %s", errSlowPart, stalledMsg.Load())
+	}
+	return n, err
+}
+
+type progressWriter struct {
+	w io.Writer
+	n atomic.Int64
+}
+
+func (c *progressWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
 func (d *downloader) getParamsFromChunk(ch *chunk) *HttpRequestParams {
 	var params HttpRequestParams
 	awsutil.Copy(&params, d.params)
@@ -550,6 +650,9 @@ type chunk struct {
 	id    int
 
 	newConcurrency bool
+	// slowGuardOff lets the part finish at any rate once its slow-part
+	// reconnects are used up.
+	slowGuardOff bool
 }
 
 func DefaultHttpRequestFunc(ctx context.Context, params *HttpRequestParams) (*http.Response, error) {
