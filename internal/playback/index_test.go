@@ -92,7 +92,7 @@ func TestReadIndexTrackSelectionAndTimeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Index{Duration: 20.101, Boundaries: []float64{0, 6, 13, 19, 20.101},
-		seekTimes: []float64{0, 9.5, 16, 19.5505}, VideoCodec: "hevc", AudioCodec: "truehd"}
+		seekTimes: []float64{0, 6.14, 13.14, 19.14}, VideoCodec: "hevc", AudioCodec: "truehd"}
 	if !reflect.DeepEqual(index, want) {
 		t.Fatalf("got %#v, want %#v", index, want)
 	}

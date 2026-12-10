@@ -22,8 +22,8 @@ type Index struct {
 	AudioCodec string
 	// DolbyVision is the selected video track's configuration record, or nil.
 	DolbyVision *DolbyVisionConfig
-	// Seek inside the boundary's first GOP, not exactly on its cue. FFmpeg's
-	// DTS seek heuristic can otherwise select the preceding GOP for B-frames.
+	// Seek just past the boundary's keyframe, not exactly on its cue: see
+	// seekPastKeyframe.
 	seekTimes []float64
 	// firstKeyframe is when the first video frame is presented. Releases
 	// remuxed with their B-frame reorder delay start video after audio (84 ms
@@ -31,6 +31,15 @@ type Index struct {
 	// shorter than its slot, which starts at 0.
 	firstKeyframe float64
 }
+
+// seekPastKeyframe is how far past a boundary keyframe its segment seeks.
+// For formats seeked by DTS with B-frames, FFmpeg moves an input seek 3/23 s
+// (130 ms) earlier, so seeking on the cue selects the preceding GOP: a
+// whole GOP downloaded for nothing. Seeking further, such as halfway to the
+// next cue, can pass keyframes the cues omit (Teki Cometh has one 167 ms
+// after a boundary) and lose the boundary keyframe and its leading pictures.
+// retimeVideo finds the boundary keyframe either way.
+const seekPastKeyframe = 0.14
 
 // DolbyVisionConfig mirrors a DOVIDecoderConfigurationRecord (ETSI GS CCM 001).
 type DolbyVisionConfig struct {
@@ -502,19 +511,9 @@ func buildIndex(info, tracks, cues []byte, segmentSize int64) (Index, error) {
 	}
 	result.Boundaries = append(result.Boundaries, result.Duration)
 	result.seekTimes = make([]float64, len(result.Boundaries)-1)
-	cue := 0
-	for n, start := range result.Boundaries[:len(result.Boundaries)-1] {
-		for cue < len(times) && times[cue] <= start {
-			cue++
-		}
-		if n == 0 {
-			continue
-		}
-		next := result.Duration
-		if cue < len(times) {
-			next = times[cue]
-		}
-		result.seekTimes[n] = start + (next-start)/2
+	for n := 1; n < len(result.seekTimes); n++ {
+		start, end := result.Boundaries[n], result.Boundaries[n+1]
+		result.seekTimes[n] = min(start+seekPastKeyframe, start+(end-start)/2)
 	}
 	return result, nil
 }

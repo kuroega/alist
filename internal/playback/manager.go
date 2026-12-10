@@ -707,16 +707,25 @@ func (m *Manager) encode(ctx context.Context, cancel context.CancelFunc, sourceU
 		// black video, so drop type 62 and keep the base layer.
 		bsf = "hevc_mp4toannexb,filter_units=remove_types=62"
 	}
-	// Input seeking preserves video packets from the preceding keyframe when
-	// stream-copying (audio is accurately trimmed). Drop that negative-PTS
-	// preroll before the MP4 muxer normalizes timestamps, and exclude the next
-	// interval's frames. Otherwise a 10-second interval can contain 15 seconds
-	// of video but only 10 seconds of audio, overlapping the following segment.
-	// Compare half a tick past each pts: duration is a float difference of two
-	// boundaries (6.715000000000003), so a keyframe exactly on the next
-	// boundary (6715 * 0.001) would otherwise also be kept here, repeating it
-	// and drifting players that accumulate sample durations.
-	bsf += fmt.Sprintf(",noise=drop='lt((pts+0.5)*tb,0)+gte((pts+0.5)*tb,%s)'", seconds(duration))
+	// Exclude the next interval's frames, or a 10-second interval can contain
+	// 15 seconds of video but only 10 seconds of audio, overlapping the
+	// following segment. Keep keyframes, so the next interval's opening one
+	// and the leading pictures decoded after it reach retimeVideo, which cuts
+	// there in decode order. The leading pictures of this interval's own
+	// keyframe have negative pts and stay; anything decoded before that
+	// keyframe (a seek that landed early) is dropped by retimeVideo, which
+	// needs no more than a few seconds of it. Compare half a tick past each
+	// pts: duration is a float difference of two boundaries
+	// (6.715000000000003).
+	//
+	// FFmpeg derives the DTS of copied Matroska video from a reorder buffer
+	// that starts empty at the seek, so leading pictures get DTS past their
+	// PTS, and "fixing" that rewrites their PTS too. Replace DTS with a run
+	// from bsfDecodeOrigin, one tick per packet, before every PTS kept;
+	// retimeVideo recovers each PTS from it and assigns the real decode
+	// timeline.
+	bsf += fmt.Sprintf(",noise=drop='lt((pts+0.5)*tb,-3)+gte((pts+0.5)*tb,%s)*not(key)',setts=pts=PTS:dts='%s/TB+N'",
+		seconds(duration), seconds(bsfDecodeOrigin))
 	// Independently encoded AAC is emitted in whole 1024-sample frames.
 	// Anchor the number of decoded frames to a single global sample grid;
 	// rounding each segment's duration independently leaves a partial last
@@ -807,35 +816,22 @@ func (m *Manager) encode(ctx context.Context, cancel context.CancelFunc, sourceU
 		return nil, fmt.Errorf("playback segment timeline: %w", err)
 	}
 	// The muxer starts every track's decode times at the segment origin, so
-	// video the source begins after audio would otherwise be presented early
-	// and fall short of its slot. Restore where the source's video begins.
-	if videoLead > 0 {
-		if err := delayVideoTrack(out.data, videoLead); err != nil {
-			return nil, fmt.Errorf("playback segment video lead: %w", err)
-		}
-	}
-	// Stream-copied B-frame video is presented one reorder delay after the
-	// source (about 83 ms for two B-frames at 24 fps), while the AAC content
-	// trails only by its priming frame. Place audio the remaining delay later
-	// so speech lines up with lips; every segment uses the session's value,
-	// keeping adjacent audio runs contiguous on the shifted grid.
-	videoDelay, err := videoPresentationDelay(out.data)
+	// video the source begins after audio (videoLead) would otherwise be
+	// presented early and fall short of its slot: its keyframe opens at
+	// start+videoLead. Stream-copied B-frame video is presented one reorder
+	// delay after the source, while the AAC content trails only by its
+	// priming frame; place audio the remaining delay later so speech lines up
+	// with lips. Every segment uses the session's delay, keeping adjacent
+	// audio runs contiguous on the shifted grid.
+	data, videoDelay, err := retimeVideo(out.data, start, videoLead, start+duration, tileVideo, settleAudioDelay)
 	if err != nil {
-		return nil, fmt.Errorf("playback segment video delay: %w", err)
-	}
-	if settleAudioDelay != nil {
-		videoDelay = settleAudioDelay(videoDelay)
+		return nil, fmt.Errorf("playback segment video timeline: %w", err)
 	}
 	audioDelaySamples := max(0, int64(math.Round(videoDelay*48000))-aacPrimingSamples)
-	if err := alignAACFrameTimeline(out.data, uint64(firstFrame)*1024+uint64(audioDelaySamples)); err != nil {
+	if err := alignAACFrameTimeline(data, uint64(firstFrame)*1024+uint64(audioDelaySamples)); err != nil {
 		return nil, fmt.Errorf("playback segment AAC timeline: %w", err)
 	}
-	if tileVideo {
-		if err := alignVideoSlot(out.data, start+videoLead, start+duration); err != nil {
-			return nil, fmt.Errorf("playback segment video timeline: %w", err)
-		}
-	}
-	return out.data, nil
+	return data, nil
 }
 
 const (

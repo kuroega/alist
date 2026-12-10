@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -961,6 +962,115 @@ func TestAdjacentSegmentsTileVideoTimeline(t *testing.T) {
 	}
 	if want := (len(boundaries) - 2) * 161; frames != want {
 		t.Fatalf("segments contain %d video frames, want %d", frames, want)
+	}
+}
+
+// x265 opens GOPs with CRA keyframes by default. Their leading pictures are
+// decoded after the keyframe but presented before it, referencing the
+// previous GOP, so they must reach the player after that keyframe in decode
+// order. Copied as part of the earlier interval without it, every player
+// dropped them: a 0.2–0.5 s freeze at each boundary while audio ran on.
+func TestOpenGOPSegmentsDecodeEveryFrame(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.mkv")
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24000/1001",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", "20", "-c:v", "libx265", "-preset", "ultrafast",
+		"-x265-params", "log-level=error:keyint=72:min-keyint=72:scenecut=0:open-gop=1:bframes=4:b-pyramid=1",
+		"-c:a", "ac3", source)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("libx265 unavailable: %v: %s", err, output)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, source)
+	}))
+	defer server.Close()
+	m := NewManager(Config{FFmpeg: ffmpeg})
+	defer m.Close()
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := m.Open(ctx, "test\x00opengop\x001", server.URL+"/p/source?sign=test&internal_playback=1", info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(session.Index.Boundaries) < 4 {
+		t.Fatalf("boundaries %v, want several intervals", session.Index.Boundaries)
+	}
+	// Play the stream as a player does: one init, then each media run.
+	init, err := m.Init(ctx, session.ID, Compatible)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := append([]byte(nil), init...)
+	for n := 0; n < len(session.Index.Boundaries)-1; n++ {
+		data, err := m.Segment(ctx, session.ID, Compatible, n)
+		if err != nil {
+			t.Fatalf("segment %d: %v", n, err)
+		}
+		_, media, ok := splitInit(data)
+		if !ok {
+			t.Fatalf("segment %d has no media run", n)
+		}
+		stream = append(stream, media...)
+	}
+	played := filepath.Join(dir, "played.mp4")
+	if err := os.WriteFile(played, stream, 0600); err != nil {
+		t.Fatal(err)
+	}
+	hash := func(input string) string {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-xerror", "-i", input, "-map", "0:v:0",
+			"-fps_mode", "passthrough", "-f", "framemd5", "-").CombinedOutput()
+		if err != nil {
+			t.Fatalf("decode %s: %v: %s", input, err, out)
+		}
+		var frames []string
+		for _, line := range strings.Split(string(out), "\n") {
+			if fields := strings.Split(line, ","); len(fields) == 6 && !strings.HasPrefix(line, "#") {
+				frames = append(frames, strings.TrimSpace(fields[5]))
+			}
+		}
+		return strings.Join(frames, " ")
+	}
+	want, got := hash(source), hash(played)
+	if wantFrames, gotFrames := len(strings.Fields(want)), len(strings.Fields(got)); gotFrames != wantFrames {
+		t.Fatalf("stream decodes %d frames, source has %d", gotFrames, wantFrames)
+	}
+	if got != want {
+		t.Fatal("stream's decoded frames differ from the source")
+	}
+	// No freeze or repeat: presentation times advance one frame at a time.
+	out, err := exec.CommandContext(ctx, ffprobe, "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "packet=pts_time", "-of", "csv=p=0", played).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pts []float64
+	for _, line := range strings.Fields(string(out)) {
+		v, err := strconv.ParseFloat(strings.Trim(line, ","), 64)
+		if err != nil {
+			t.Fatalf("pts %q: %v", line, err)
+		}
+		pts = append(pts, v)
+	}
+	sort.Float64s(pts)
+	for i := 1; i < len(pts); i++ {
+		if gap := pts[i] - pts[i-1]; gap < 0.035 || gap > 0.05 {
+			t.Fatalf("presentation jumps %.1f ms at %.3f s", gap*1000, pts[i-1])
+		}
 	}
 }
 
