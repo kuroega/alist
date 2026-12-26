@@ -55,6 +55,8 @@ const (
 	DeviceSessionTTL        = "device_session_ttl"
 	MetaNotFoundCacheExpire = "meta_not_found_cache_expire"
 	MaxExtractSize          = "max_extract_size"
+	AssrtToken              = "assrt_token"
+	OpenSubtitlesAPIKey     = "opensubtitles_api_key"
 
 	// index
 	SearchIndex     = "search_index"
