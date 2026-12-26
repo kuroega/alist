@@ -112,6 +112,7 @@ func Init(e *gin.Engine) {
 	public.POST("/share/get", handles.GetPublicShare)
 
 	_fs(auth.Group("/fs"))
+	_subtitles(auth.Group("/subtitles", middlewares.AuthNotGuest))
 	share := auth.Group("/share", middlewares.AuthNotGuest)
 	share.POST("/create", handles.CreateShare)
 	share.POST("/update", handles.UpdateShare)
@@ -220,6 +221,16 @@ func admin(g *gin.RouterGroup) {
 	session.GET("/list", handles.ListSessions)
 	session.POST("/evict", handles.EvictSession)
 
+}
+
+// Only the calls a subtitle search needs, so the stored keys can't be used for
+// anything else.
+func _subtitles(g *gin.RouterGroup) {
+	g.GET("/services", handles.SubtitleServices)
+	g.GET("/assrt/sub/search", handles.SubtitleCall("assrt", "/sub/search"))
+	g.GET("/assrt/file", handles.AssrtFile)
+	g.GET("/opensubtitles/subtitles", handles.SubtitleCall("opensubtitles", "/subtitles"))
+	g.POST("/opensubtitles/download", handles.SubtitleCall("opensubtitles", "/download"))
 }
 
 func _fs(g *gin.RouterGroup) {
