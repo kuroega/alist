@@ -113,6 +113,7 @@ func Init(e *gin.Engine) {
 
 	_fs(auth.Group("/fs"))
 	_subtitles(auth.Group("/subtitles", middlewares.AuthNotGuest))
+	_mediaMetadata(auth.Group("/media_metadata", middlewares.AuthNotGuest))
 	share := auth.Group("/share", middlewares.AuthNotGuest)
 	share.POST("/create", handles.CreateShare)
 	share.POST("/update", handles.UpdateShare)
@@ -231,6 +232,14 @@ func _subtitles(g *gin.RouterGroup) {
 	g.GET("/assrt/file", handles.AssrtFile)
 	g.GET("/opensubtitles/subtitles", handles.SubtitleCall("opensubtitles", "/subtitles"))
 	g.POST("/opensubtitles/download", handles.SubtitleCall("opensubtitles", "/download"))
+}
+
+// Metadata that clients looked up online and share with each other.
+func _mediaMetadata(g *gin.RouterGroup) {
+	g.POST("/get", handles.GetMediaMetadata)
+	g.POST("/save", handles.SaveMediaMetadata)
+	// It clears what every user's clients share.
+	g.POST("/clear", middlewares.AuthAdmin, handles.ClearMediaMetadata)
 }
 
 func _fs(g *gin.RouterGroup) {
